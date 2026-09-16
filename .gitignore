@@ -1,0 +1,4 @@
+memory/hermes.db
+memory/hermes.db-shm
+memory/hermes.db-wal
+__pycache__/

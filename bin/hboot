@@ -1,0 +1,8 @@
+#!/bin/sh
+# SessionStart hook. The SQLite store is disposable (a fresh container has no
+# memory/hermes.db); memory/facts.md is the durable copy, so rebuild from it
+# before briefing. Always exits 0 -- a memory failure must never block a session.
+ROOT="${CLAUDE_PROJECT_DIR:-$(cd "$(dirname "$0")/.." && pwd)}"
+[ -f "$ROOT/memory/hermes.db" ] || "$ROOT/bin/hmem" import >/dev/null 2>&1
+"$ROOT/bin/hmem" brief -n 8 2>/dev/null
+exit 0

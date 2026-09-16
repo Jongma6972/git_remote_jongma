@@ -1,0 +1,335 @@
+#!/usr/bin/env python3
+"""hmem - Hermes-like persistent memory for Claude Code.
+
+Hermes Agent stores facts in SQLite + FTS5 and retrieves them on every turn.
+This is the same idea in ~300 lines of stdlib Python, with one addition:
+the durable copy is a git-tracked Markdown file, so memory survives a wiped
+container and is reviewable in a diff.
+
+  hmem add "text" [--kind fact|pref|event|skill] [--tags a,b] [--source S]
+  hmem search "query" [-n 10]
+  hmem recall                 # reads hook JSON on stdin, prints context block
+  hmem brief [-n 8]           # session-start briefing: prefs + recent context
+  hmem recent [-n 20]
+  hmem forget <id>
+  hmem export                 # DB  -> memory/facts.md
+  hmem import                 # memory/facts.md -> DB  (rebuild after wipe)
+  hmem stats
+"""
+import argparse
+import json
+import os
+import re
+import sqlite3
+import sys
+import time
+from datetime import datetime, timezone
+
+ROOT = os.environ.get("CLAUDE_PROJECT_DIR") or os.path.dirname(
+    os.path.dirname(os.path.abspath(__file__))
+)
+MEM_DIR = os.path.join(ROOT, "memory")
+DB_PATH = os.path.join(MEM_DIR, "hermes.db")
+MD_PATH = os.path.join(MEM_DIR, "facts.md")
+KINDS = ("fact", "pref", "event", "skill")
+TERM_RE = re.compile(r"[0-9A-Za-z\uac00-\ud7a3]{2,}")
+
+
+def now_iso():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def connect():
+    os.makedirs(MEM_DIR, exist_ok=True)
+    db = sqlite3.connect(DB_PATH)
+    db.execute("PRAGMA journal_mode=WAL")
+    db.execute(
+        """CREATE TABLE IF NOT EXISTS facts (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             body TEXT NOT NULL,
+             kind TEXT NOT NULL DEFAULT 'fact',
+             tags TEXT NOT NULL DEFAULT '',
+             source TEXT NOT NULL DEFAULT '',
+             created_at TEXT NOT NULL,
+             hits INTEGER NOT NULL DEFAULT 0)"""
+    )
+    # trigram tokenizer: substring matching, which Korean agglutination needs
+    # ("마케팅을" must still match a fact stored as "마케팅").
+    db.execute(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS facts_fts USING fts5("
+        "body, tags, content='facts', content_rowid='id', tokenize='trigram')"
+    )
+    db.executescript(
+        """CREATE TRIGGER IF NOT EXISTS facts_ai AFTER INSERT ON facts BEGIN
+             INSERT INTO facts_fts(rowid, body, tags) VALUES (new.id, new.body, new.tags);
+           END;
+           CREATE TRIGGER IF NOT EXISTS facts_ad AFTER DELETE ON facts BEGIN
+             INSERT INTO facts_fts(facts_fts, rowid, body, tags)
+               VALUES ('delete', old.id, old.body, old.tags);
+           END;
+           CREATE TRIGGER IF NOT EXISTS facts_au AFTER UPDATE OF body, tags ON facts BEGIN
+             INSERT INTO facts_fts(facts_fts, rowid, body, tags)
+               VALUES ('delete', old.id, old.body, old.tags);
+             INSERT INTO facts_fts(rowid, body, tags) VALUES (new.id, new.body, new.tags);
+           END;"""
+    )
+    db.commit()
+    return db
+
+
+def _variants(term):
+    """Trigram MATCH is a substring test, so a stored stem never matches an
+    inflected query ("마케팅" vs "마케팅을"). Emit the term plus prefixes with up
+    to 3 trailing chars stripped, which covers Korean josa/eomi and English
+    inflection without dropping below the 3-char trigram floor."""
+    term = term.replace('"', "")
+    out = []
+    for cut in range(0, 4):
+        v = term[: len(term) - cut]
+        if len(v) >= 3:
+            out.append(v)
+    return out
+
+
+def search(db, query, limit=10):
+    """FTS5 for >=3-char terms, LIKE for 2-char ones, merged and deduped."""
+    terms = TERM_RE.findall(query)
+    if not terms:
+        return []
+    scored = {}
+    long_terms = sorted({v for t in terms for v in _variants(t)})
+    if long_terms:
+        expr = " OR ".join('"%s"' % t for t in long_terms)
+        try:
+            rows = db.execute(
+                """SELECT f.id, f.body, f.kind, f.tags, f.created_at, bm25(facts_fts)
+                     FROM facts_fts JOIN facts f ON f.id = facts_fts.rowid
+                    WHERE facts_fts MATCH ? ORDER BY bm25(facts_fts) LIMIT ?""",
+                (expr, limit * 3),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            rows = []
+        for r in rows:
+            scored[r[0]] = (r[5], r)
+    short_terms = [t for t in terms if len(t) < 3]
+    for t in short_terms:
+        rows = db.execute(
+            """SELECT id, body, kind, tags, created_at FROM facts
+                WHERE body LIKE ? OR tags LIKE ? ORDER BY id DESC LIMIT ?""",
+            ("%%%s%%" % t, "%%%s%%" % t, limit),
+        ).fetchall()
+        for r in rows:
+            scored.setdefault(r[0], (0.0, r + (0.0,)))
+    out = sorted(scored.values(), key=lambda p: p[0])[:limit]
+    return [p[1] for p in out]
+
+
+def fmt(row):
+    fid, body, kind, tags, created = row[0], row[1], row[2], row[3], row[4]
+    tag_s = " [%s]" % tags if tags else ""
+    return "#%d (%s, %s)%s %s" % (fid, kind, created[:10], tag_s, body)
+
+
+def cmd_add(db, a):
+    body = a.text.strip()
+    if not body:
+        sys.exit("hmem: empty fact")
+    dup = db.execute("SELECT id FROM facts WHERE body = ?", (body,)).fetchone()
+    if dup:
+        print("already known: #%d" % dup[0])
+        return
+    cur = db.execute(
+        "INSERT INTO facts (body, kind, tags, source, created_at) VALUES (?,?,?,?,?)",
+        (body, a.kind, a.tags or "", a.source or "", now_iso()),
+    )
+    db.commit()
+    print("remembered #%d" % cur.lastrowid)
+    export(db)
+
+
+def cmd_search(db, a):
+    rows = search(db, a.query, a.n)
+    if not rows:
+        print("no match")
+        return
+    for r in rows:
+        print(fmt(r))
+        db.execute("UPDATE facts SET hits = hits + 1 WHERE id = ?", (r[0],))
+    db.commit()
+
+
+def cmd_recall(db, a):
+    """UserPromptSubmit hook entry point. Never fails the turn, never echoes noise."""
+    try:
+        payload = json.load(sys.stdin)
+        prompt = payload.get("prompt", "")
+    except Exception:
+        return
+    rows = search(db, prompt, a.n)
+    if not rows:
+        return
+    print("<hermes-memory>")
+    print("Facts recalled from persistent memory (may be stale; verify before acting):")
+    for r in rows:
+        print("- " + fmt(r))
+    print("</hermes-memory>")
+
+
+def cmd_brief(db, a):
+    """SessionStart hook entry point: standing preferences + what happened last."""
+    prefs = db.execute(
+        "SELECT id, body, kind, tags, created_at FROM facts WHERE kind = 'pref' ORDER BY id"
+    ).fetchall()
+    recent = db.execute(
+        "SELECT id, body, kind, tags, created_at FROM facts WHERE kind != 'pref'"
+        " ORDER BY id DESC LIMIT ?",
+        (a.n,),
+    ).fetchall()
+    if not prefs and not recent:
+        return
+    print("<hermes-memory>")
+    if prefs:
+        print("Standing preferences:")
+        for r in prefs:
+            print("- " + fmt(r))
+    if recent:
+        print("Recent context:")
+        for r in recent:
+            print("- " + fmt(r))
+    print("</hermes-memory>")
+
+
+def cmd_recent(db, a):
+    for r in db.execute(
+        "SELECT id, body, kind, tags, created_at FROM facts ORDER BY id DESC LIMIT ?",
+        (a.n,),
+    ):
+        print(fmt(r))
+
+
+def cmd_forget(db, a):
+    db.execute("DELETE FROM facts WHERE id = ?", (a.id,))
+    db.commit()
+    print("forgot #%d" % a.id)
+    export(db)
+
+
+def export(db, _a=None):
+    rows = db.execute(
+        "SELECT id, body, kind, tags, source, created_at FROM facts ORDER BY id"
+    ).fetchall()
+    lines = [
+        "# Hermes memory",
+        "",
+        "Durable export of `memory/hermes.db`. Committed on purpose: the database is",
+        "disposable, this file is the memory. Rebuild with `bin/hmem import`.",
+        "",
+        "| id | kind | tags | created | fact |",
+        "| -- | ---- | ---- | ------- | ---- |",
+    ]
+    for r in rows:
+        body = r[1].replace("|", "\\|").replace("\n", " ")
+        lines.append(
+            "| %d | %s | %s | %s | %s |" % (r[0], r[2], r[3] or "-", r[5][:10], body)
+        )
+    lines.append("")
+    os.makedirs(MEM_DIR, exist_ok=True)
+    with open(MD_PATH, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines))
+    return len(rows)
+
+
+def cmd_export(db, a):
+    print("exported %d facts -> %s" % (export(db), MD_PATH))
+
+
+def cmd_import(db, a):
+    if not os.path.exists(MD_PATH):
+        sys.exit("hmem: %s not found" % MD_PATH)
+    added = 0
+    with open(MD_PATH, encoding="utf-8") as fh:
+        for line in fh:
+            if not line.startswith("|"):
+                continue
+            cells = [c.strip() for c in line.strip().strip("|").split("|")]
+            if len(cells) != 5 or not cells[0].isdigit():
+                continue
+            fid, kind, tags, created, body = cells
+            body = body.replace("\\|", "|")
+            tags = "" if tags == "-" else tags
+            if db.execute("SELECT 1 FROM facts WHERE body = ?", (body,)).fetchone():
+                continue
+            db.execute(
+                "INSERT INTO facts (body, kind, tags, source, created_at) VALUES (?,?,?,?,?)",
+                (body, kind, tags, "import", created),
+            )
+            added += 1
+    db.commit()
+    print("imported %d new facts" % added)
+
+
+def cmd_stats(db, a):
+    total = db.execute("SELECT COUNT(*) FROM facts").fetchone()[0]
+    print("facts: %d" % total)
+    for kind, n in db.execute(
+        "SELECT kind, COUNT(*) FROM facts GROUP BY kind ORDER BY 2 DESC"
+    ):
+        print("  %-6s %d" % (kind, n))
+    top = db.execute(
+        "SELECT id, body, hits FROM facts WHERE hits > 0 ORDER BY hits DESC LIMIT 5"
+    ).fetchall()
+    if top:
+        print("most recalled:")
+        for fid, body, hits in top:
+            print("  #%d (%dx) %s" % (fid, hits, body[:70]))
+
+
+def main():
+    p = argparse.ArgumentParser(prog="hmem", description=__doc__)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("add")
+    s.add_argument("text")
+    s.add_argument("--kind", choices=KINDS, default="fact")
+    s.add_argument("--tags", default="")
+    s.add_argument("--source", default="")
+    s.set_defaults(fn=cmd_add)
+
+    s = sub.add_parser("search")
+    s.add_argument("query")
+    s.add_argument("-n", type=int, default=10)
+    s.set_defaults(fn=cmd_search)
+
+    s = sub.add_parser("recall")
+    s.add_argument("-n", type=int, default=5)
+    s.set_defaults(fn=cmd_recall)
+
+    s = sub.add_parser("brief")
+    s.add_argument("-n", type=int, default=8)
+    s.set_defaults(fn=cmd_brief)
+
+    s = sub.add_parser("recent")
+    s.add_argument("-n", type=int, default=20)
+    s.set_defaults(fn=cmd_recent)
+
+    s = sub.add_parser("forget")
+    s.add_argument("id", type=int)
+    s.set_defaults(fn=cmd_forget)
+
+    sub.add_parser("export").set_defaults(fn=cmd_export)
+    sub.add_parser("import").set_defaults(fn=cmd_import)
+    sub.add_parser("stats").set_defaults(fn=cmd_stats)
+
+    a = p.parse_args()
+    db = connect()
+    try:
+        a.fn(db, a)
+    finally:
+        db.close()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except BrokenPipeError:
+        pass
